@@ -1,0 +1,65 @@
+== health: http://127.0.0.1:8000/health
+{"status":"ok","service":"midi-rehearsal-cutter","data_dir":"/workspace/data","time":"2026-12-08T14:19:38.004295+00:00"}
+HTTP 200
+
+== upload /workspace/samples/cross_boundary.mid (multipart field 'file')
+HTTP 201
+{"file_id":"d3d5d0d42884457d","filename":"cross_boundary.mid","status":"archived","size_bytes":130,"midi_format":0,"ppqn":480,"channel":0,"end_tick":3000,"event_count":23,"note_count":9,"tempo_count":4,"index_bytes":8786,"index_path":"/workspace/data/index/d3d5d0d42884457d.json","original_path":"/workspace/data/originals/d3d5d0d42884457d.mid","index_url":"/api/midi/d3d5d0d42884457d","original_url":"/api/midi/d3d5d0d42884457d/original","export_url":"/api/midi/d3d5d0d42884457d/exports"}
+file_id=d3d5d0d42884457d  (index_bytes=8786)
+
+== GET index
+HTTP 200
+{
+  "file_id": "d3d5d0d42884457d",
+  "ppqn": 480,
+  "channel": 0,
+  "end_tick": 3000,
+  "note_count": 9,
+  "tempo_count": 4,
+  "index_bytes": 8786
+}
+
+== export [1200,2400) -> JSON report
+HTTP 201
+{"export_id":"a12e5b11e1e64eb3","file_id":"d3d5d0d42884457d","filename":"export_d3d5d0d42884457d_1200-2400.mid","start_tick":1200,"end_tick":2400,"tick_length":1200,"half_open_interval":"[start, end)","ppqn":480,"baseline_tempo_us_per_quarter":600000,"baseline_bpm":100.0,"tempo_changes_inside":[{"tick":600,"us_per_quarter":500000}],"exported_note_count":6,"crossing_start_pitches":[64],"released_at_end_pitches":[67,69],"export_bytes":86,"index_bytes":8786,"original_bytes_read":130,"original_file_size":130,"export_path":"/workspace/data/exports/a12e5b11e1e64eb3.mid","download_url":"/api/exports/a12e5b11e1e64eb3/file","generated_at":"2026-12-08T14:19:38.117275+00:00"}
+export_id=a12e5b11e1e64eb3
+
+== download exported MIDI (headers)
+download HTTP 200, 86 bytes, audio/midi
+x-export-id: a12e5b11e1e64eb3
+content-disposition: attachment; filename="export_a12e5b11e1e64eb3.mid"
+
+== export directly as file bytes (?response=file)
+file-mode HTTP 200, 86 bytes
+x-index-bytes: 8786
+x-original-bytes-read: 130
+content-type: audio/midi
+two downloads are byte-identical
+
+== bad fixtures (expect HTTP 400 with byte_offset)
+-- bad_magic.mid
+  HTTP 400
+  byte_offset=0 byte_position=1 field=header_magic
+-- bad_track_magic.mid
+  HTTP 400
+  byte_offset=14 byte_position=15 field=track_magic
+-- bad_track_length.mid
+  HTTP 400
+  byte_offset=18 byte_position=19 field=track_length
+-- truncated_event.mid
+  HTTP 400
+  byte_offset=25 byte_position=26 field=event_data
+-- truncated_vlq.mid
+  HTTP 400
+  byte_offset=22 byte_position=23 field=vlq
+
+== valid upload again after rejections
+HTTP 201
+new file_id=ccc1fe5b00434b94 index_bytes=8786 status=archived
+
+== read back the export with the project codec
+format=0 ppqn=480 end_tick=1200
+notes: [(60, 0, 720, 90), (62, 600, 1080, 65), (64, 0, 600, 70), (67, 0, 1200, 75), (69, 900, 1200, 80), (72, 300, 900, 60)]
+tempos: [(0, 600000), (600, 500000)]
+
+smoke flow finished against http://127.0.0.1:8000

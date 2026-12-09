@@ -1,0 +1,15 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime data (originals / indexes / exports) is produced by the service;
+# the bundled fixtures live in samples/ and are committed.
+/data/*
+!/data/.gitkeep
+
+# OS / editor
+.DS_Store
+*.swp

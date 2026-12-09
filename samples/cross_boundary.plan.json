@@ -1,0 +1,95 @@
+{
+  "source_file": "cross_boundary.mid",
+  "ppqn": 480,
+  "start_tick": 1200,
+  "end_tick": 2400,
+  "interval": "[start, end)",
+  "expected_tempos_relative": [
+    {
+      "tick": 0,
+      "us_per_quarter": 600000,
+      "bpm": 100.0
+    },
+    {
+      "tick": 600,
+      "us_per_quarter": 500000,
+      "bpm": 120.0
+    }
+  ],
+  "expected_notes_relative": [
+    {
+      "pitch": 64,
+      "on_tick": 0,
+      "off_tick": 600,
+      "on_velocity": 70,
+      "off_velocity": 64,
+      "note": "E4",
+      "role": "crosses start"
+    },
+    {
+      "pitch": 60,
+      "on_tick": 0,
+      "off_tick": 720,
+      "on_velocity": 90,
+      "off_velocity": 64,
+      "note": "C4",
+      "role": "legato re-trigger at start"
+    },
+    {
+      "pitch": 67,
+      "on_tick": 0,
+      "off_tick": 1200,
+      "on_velocity": 75,
+      "off_velocity": 64,
+      "note": "G4",
+      "role": "starts at start, ends at end -> released at end"
+    },
+    {
+      "pitch": 72,
+      "on_tick": 300,
+      "off_tick": 900,
+      "on_velocity": 60,
+      "off_velocity": 64,
+      "note": "C5",
+      "role": "inside"
+    },
+    {
+      "pitch": 62,
+      "on_tick": 600,
+      "off_tick": 1080,
+      "on_velocity": 65,
+      "off_velocity": 64,
+      "note": "D4",
+      "role": "inside"
+    },
+    {
+      "pitch": 69,
+      "on_tick": 900,
+      "off_tick": 1200,
+      "on_velocity": 80,
+      "off_velocity": 64,
+      "note": "A4",
+      "role": "crosses end -> released at end"
+    }
+  ],
+  "excluded_notes": [
+    {
+      "pitch": 60,
+      "on_tick": 0,
+      "off_tick": 1200,
+      "why": "ends exactly at start (boundary off dropped)"
+    },
+    {
+      "pitch": 67,
+      "on_tick": 0,
+      "off_tick": 480,
+      "why": "entirely before start"
+    },
+    {
+      "pitch": 65,
+      "on_tick": 2400,
+      "off_tick": 3000,
+      "why": "starts exactly at end (exclusive)"
+    }
+  ]
+}

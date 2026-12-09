@@ -1,0 +1,46 @@
+INFO:     Started server process [787]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8123 (Press CTRL+C to quit)
+INFO:     127.0.0.1:54812 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54816 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54822 - "POST /api/midi HTTP/1.1" 201 Created
+INFO:     127.0.0.1:54832 - "GET /api/midi/ea7a7e13ae344238 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54838 - "GET /api/midi/ea7a7e13ae344238/original HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54848 - "POST /api/midi/ea7a7e13ae344238/exports HTTP/1.1" 201 Created
+INFO:     127.0.0.1:54858 - "GET /api/exports/f8bb52cf1ee0440f/file HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54862 - "POST /api/midi?filename=raw_upload.mid HTTP/1.1" 201 Created
+INFO:     127.0.0.1:54870 - "POST /api/midi HTTP/1.1" 201 Created
+INFO:     127.0.0.1:54872 - "POST /api/midi/d4853a7ecdf14789/slice HTTP/1.1" 201 Created
+INFO:     127.0.0.1:54880 - "POST /api/midi/ea7a7e13ae344238/exports?response=file HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54896 - "POST /api/midi/ea7a7e13ae344238/exports HTTP/1.1" 201 Created
+INFO:     127.0.0.1:54908 - "GET /api/exports/0cc11d22af1a478a/file HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54914 - "POST /api/midi/ea7a7e13ae344238/exports HTTP/1.1" 201 Created
+INFO:     127.0.0.1:54924 - "GET /api/exports/29604eff391b4161/file HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54934 - "POST /api/midi/ea7a7e13ae344238/exports HTTP/1.1" 201 Created
+INFO:     127.0.0.1:54940 - "GET /api/exports/3845bf93cd894edc/file HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54952 - "GET /api/exports HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54958 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:54968 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:54970 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:54974 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:54980 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:54986 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:55002 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:55014 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:55028 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55040 - "POST /api/midi HTTP/1.1" 201 Created
+INFO:     127.0.0.1:55042 - "POST /api/midi/43ea8bc86a3d4144/exports HTTP/1.1" 201 Created
+INFO:     127.0.0.1:55044 - "GET /api/exports/ee713307cf994366/file HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55050 - "POST /api/midi/923d0a10fba2426a/exports HTTP/1.1" 201 Created
+INFO:     127.0.0.1:55064 - "GET /api/midi/nope1234567890 HTTP/1.1" 404 Not Found
+INFO:     127.0.0.1:55070 - "GET /api/midi/AAAAAAAAAAAAAAAA HTTP/1.1" 404 Not Found
+INFO:     127.0.0.1:55072 - "GET /api/exports/nope1234567890/file HTTP/1.1" 404 Not Found
+INFO:     127.0.0.1:55076 - "POST /api/midi/ea7a7e13ae344238/exports HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:55082 - "POST /api/midi/ea7a7e13ae344238/exports HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:55088 - "POST /api/midi/ea7a7e13ae344238/exports HTTP/1.1" 422 Unprocessable Entity
+INFO:     127.0.0.1:55090 - "GET /api/midi HTTP/1.1" 200 OK
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+INFO:     Finished server process [787]

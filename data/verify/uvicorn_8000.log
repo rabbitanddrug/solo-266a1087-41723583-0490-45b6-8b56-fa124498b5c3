@@ -1,0 +1,32 @@
+INFO:     Started server process [403]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+INFO:     127.0.0.1:41108 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:41116 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:59154 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:59156 - "POST /api/midi HTTP/1.1" 201 Created
+INFO:     127.0.0.1:59162 - "GET /api/midi/ HTTP/1.1" 307 Temporary Redirect
+INFO:     127.0.0.1:59164 - "POST /api/midi//exports HTTP/1.1" 404 Not Found
+INFO:     127.0.0.1:59168 - "GET /api/exports//file HTTP/1.1" 404 Not Found
+INFO:     127.0.0.1:59180 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:59184 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:59192 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:59202 - "POST /api/midi HTTP/1.1" 201 Created
+INFO:     127.0.0.1:35350 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35366 - "POST /api/midi HTTP/1.1" 201 Created
+INFO:     127.0.0.1:35376 - "GET /api/midi/183dbf1893024e35 HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35386 - "POST /api/midi/183dbf1893024e35/exports HTTP/1.1" 201 Created
+INFO:     127.0.0.1:35390 - "GET /api/exports/9ea21edb9dba46c3/file HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35398 - "POST /api/midi/183dbf1893024e35/exports?response=file HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35404 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:35406 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:35418 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:35428 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:35436 - "POST /api/midi HTTP/1.1" 400 Bad Request
+INFO:     127.0.0.1:35448 - "POST /api/midi HTTP/1.1" 201 Created
+INFO:     127.0.0.1:35076 - "GET /health HTTP/1.1" 200 OK
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+INFO:     Finished server process [403]
