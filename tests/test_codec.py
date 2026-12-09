@@ -14,9 +14,13 @@ sys.path.insert(0, str(ROOT))
 from app.midi_codec import (  # noqa: E402
     MIDIError,
     OutEvent,
+    build_slice,
     encode_vlq,
+    encoded_midi_size,
     parse_midi,
+    read_track_span,
     write_midi,
+    write_midi_iter,
 )
 
 SAMPLES = ROOT / "samples"
@@ -174,6 +178,40 @@ class ErrorPositionTests(unittest.TestCase):
         self.assertEqual(cm.exception.extra["field"], "missing_end_of_track")
 
 
+class WriterStreamTests(unittest.TestCase):
+    def test_stream_chunks_are_small_and_concatenate_to_bytes(self) -> None:
+        events = [
+            OutEvent(0, "tempo", us_per_quarter=500_000, order_key=0),
+            OutEvent(0, "note_on", pitch=60, velocity=80, order_key=1),
+            OutEvent(480, "note_off", pitch=60, velocity=64, order_key=2),
+        ]
+        chunks = list(write_midi_iter(events, 480))
+        data = b"".join(chunks)
+        self.assertEqual(data, write_midi(events, 480))
+        # Header (14 B), track header (8 B), then one chunk per input event
+        # plus EOT; no chunk carries more than a single small event.
+        self.assertEqual(len(chunks), 2 + 4)
+        self.assertEqual(len(chunks[0]), 14)
+        self.assertEqual(len(chunks[1]), 8)
+        self.assertLessEqual(max(len(c) for c in chunks[2:]), 8)
+
+    def test_declared_track_length_matches_emitted_bytes(self) -> None:
+        events = [OutEvent(tick=0, kind="note_on", pitch=60, velocity=80, order_key=0),
+                  OutEvent(tick=4096, kind="note_off", pitch=60, velocity=64, order_key=1)]
+        data = write_midi(events, 480)
+        declared, actual = read_track_span(data)
+        self.assertEqual(declared, actual)
+        # MTrk length field counted by the separate sizing pass.
+        self.assertEqual(encoded_midi_size(events, 480), len(data))
+        declared_len = int.from_bytes(data[18:22], "big")
+        self.assertEqual(declared_len, len(data) - 22)
+
+    def test_invalid_event_raises_during_sizing_before_any_bytes(self) -> None:
+        bad = [OutEvent(0, "pitch_bend", pitch=60, velocity=1, order_key=0)]
+        with self.assertRaises(ValueError):
+            encoded_midi_size(bad, 480)
+
+
 class SliceSemanticsTests(unittest.TestCase):
     def test_cross_boundary_fixture_plan(self) -> None:
         plan_path = SAMPLES / "cross_boundary.plan.json"
@@ -182,7 +220,6 @@ class SliceSemanticsTests(unittest.TestCase):
         import json
         plan = json.loads(plan_path.read_text(encoding="utf-8"))
         doc = parse_midi((SAMPLES / "cross_boundary.mid").read_bytes())
-        from app.midi_codec import build_slice
         r = build_slice(doc, plan["start_tick"], plan["end_tick"])
 
         self.assertEqual(r.baseline_tempo_us, 600_000)
@@ -205,6 +242,8 @@ class SliceSemanticsTests(unittest.TestCase):
         back = parse_midi(r.data)
         self.assertEqual(back.ppqn, 480)
         self.assertEqual(back.end_tick, 1200)
+        self.assertEqual(len(r.data), r.encoded_bytes)
+        self.assertEqual(b"".join(r.iter_bytes()), r.data)
         back_intervals = sorted(
             (n.pitch, n.on_tick, n.off_tick) for n in back.notes
         )
@@ -216,7 +255,6 @@ class SliceSemanticsTests(unittest.TestCase):
 
     def test_range_validation(self) -> None:
         doc = parse_midi((SAMPLES / "cross_boundary.mid").read_bytes())
-        from app.midi_codec import build_slice
         with self.assertRaises(MIDIError):
             build_slice(doc, 100, 100)
         with self.assertRaises(MIDIError):

@@ -66,7 +66,7 @@ python3 -m venv .venv
 | `GET /api/midi` | 列出已归档文件（读盘上索引） |
 | `GET /api/midi/{file_id}` | 读取某个文件的完整索引 JSON（含 `index_bytes`） |
 | `GET /api/midi/{file_id}/original` | 下载原样保存的原 MIDI（字节不变） |
-| `POST /api/midi/{file_id}/exports` | 按 `{"start_tick":S,"end_tick":E}` 导出；默认返回 JSON 报告；加 `?response=file` 或 `Accept: audio/midi` 直接返回 MIDI 字节（统计在响应头）。别名 `/api/midi/{id}/export`、`/api/midi/{id}/slice` |
+| `POST /api/midi/{file_id}/exports` | 按 `{"start_tick":S,"end_tick":E}` 导出；默认返回 **JSON 回执（201）**；加 `?response=file` 或 `Accept: audio/midi` **直接返回 MIDI 文件字节（200，语义上仍新建导出：响应头 `X-Export-Id` / `Location` / `X-Export-Created: 201`）**。别名 `/api/midi/{id}/export`、`/api/midi/{id}/slice` |
 | `GET /api/exports/{export_id}/file` | 下载某次导出的 MIDI 文件 |
 | `GET /api/exports` | 列出已生成的导出文件 |
 
@@ -138,6 +138,15 @@ curl -X POST http://localhost:8000/api/midi/d3d5d0d42884457d/exports \
   "index_bytes": 8786,
   "original_bytes_read": 130,
   "original_file_size": 130,
+  "original_declared_track_end": 130,
+  "original_truncated_by": 0,
+  "original_truncation_offset": null,
+  "encoding": {
+    "encoded_chunks": 17,
+    "peak_retained_encoded_bytes": 14,
+    "peak_write_chunk_bytes": 14,
+    "whole_clip_materializations": 0
+  },
   "download_url": "/api/exports/a12e5b11e1e64eb3/file"
 }
 ```
@@ -146,16 +155,31 @@ curl -X POST http://localhost:8000/api/midi/d3d5d0d42884457d/exports \
   `read_bytes()` 读取归档原文件并重新解码（不是复用内存缓存），因此每次导出都会
   产生该计数；本样例原文件 130 字节，故每次均为 `130`。
 - `index_bytes`：源文件索引的盘上字节数（每次导出响应都回带）。
+- `original_declared_track_end` / `original_file_size`：`MTrk` 长度字段声明的轨道
+  结束偏移与归档原文件实际大小。原轨在归档**之后**被截断时（尾部少字节），两者
+  不等：`original_truncated_by` 给出缺少的字节数，`original_truncation_offset`
+  给出**原文件中第一个缺失字节的位置**（0 基，等于实际文件大小；
+  `truncation_position` 为对应的 1 基位置）。此时导出请求返回 400
+  （`field=track_length`），响应中同时带 `truncation_offset` /
+  `truncation_position` / `missing_bytes` / `declared_track_end` / `file_size`。
+- `encoding`：本次导出编码/写盘的暂留字节统计（见 2.4）：`encoded_chunks` 为写出
+  的编码块数，`peak_retained_encoded_bytes` 为编码期间任意时刻同时存活的已编码
+  字节峰值（通常为 8 字节的 MTrk 头或 14 字节的 MThd 头，与片段长度无关），`peak_write_chunk_bytes` 为单次写盘块最大值，
+  `whole_clip_materializations` 必须为 0（表示导出路径从未把整份编码字节拼成一个对象）。
 
 下载导出文件：
 
 ```bash
 curl -OJ http://localhost:8000/api/exports/a12e5b11e1e64eb3/file
-# 或直接让导出接口返回 MIDI 字节（统计在 X-Index-Bytes / X-Original-Bytes-Read 头）：
+# 或直接让导出接口返回 MIDI 字节（200；导出编号/统计在响应头）：
 curl -X POST 'http://localhost:8000/api/midi/d3d5d0d42884457d/exports?response=file' \
      -H 'Content-Type: application/json' -d '{"start_tick":1200,"end_tick":2400}' \
-     -o clip.mid -D - | grep -iE 'content-type|x-index|x-original'
+     -o clip.mid -D - | grep -iE 'content-type|location|x-export|x-index|x-original'
 ```
+
+直接返回的文件与 `GET /api/exports/{id}/file` 下载的同一导出**逐字节相同**：
+两者都来自同一个原子落盘的 `data/exports/<export_id>.mid`。`MTrk` 声明长度由与
+写出同一套编码函数的两遍计数得到，与实长严格一致。
 
 也可以直接运行 `scripts/curl_smoke.sh [BASE_URL]` 走一遍完整 curl 流程。
 
@@ -175,14 +199,48 @@ curl -F 'file=@samples/bad_magic.mid' http://localhost:8000/api/midi
 }
 ```
 
-所有解析错误都是同样的扁平结构：`byte_offset`（0 基绝对偏移）、`byte_position`
-（1 基“第几个字节”）、`field`（错误类别）以及上下文（如 `declared_track_end`、
-`file_size`、`pitch`、`previous_start_tick` 等）。错误请求不写任何归档文件；
-服务无状态，**后续请求照常**（实测在连续拒收 5 个坏样例 + 3 个语义坏文件后，
-再次上传与导出均 201/200）。
-
 参数错误：`end_tick <= start_tick` 或 `end_tick > 轨结束 tick` 返回 400；
 `tick` 为负数或缺字段由 Pydantic 返回 422；未知/非法 `file_id`、`export_id` 返回 404。
+
+所有解析错误都是同样的扁平结构：`byte_offset`（0 基绝对偏移）、`byte_position`
+（1 基“第几个字节”）、`field`（错误类别）以及上下文（如 `declared_track_end`、
+`file_size`、`pitch`、`previous_start_tick` 等）。**原轨尾部被截断**时还额外报告
+`truncation_offset`（原文件中第一个缺失字节的 0 基位置，等于实读文件大小）、
+`truncation_position`（其 1 基位置）与 `missing_bytes`（声明长度与实长的差）。
+错误请求不写任何归档文件；服务无状态，**后续请求照常**（实测在连续拒收
+5 个坏样例 + 3 个语义坏文件后，再次上传与导出均 201/200）。
+
+导出写盘中途失败（磁盘错误等）返回 **500**，结构为
+`{"error": "export_write_failed", "message": ..., "export_committed": false}`，
+不含 `export_id`/下载地址；本次不会留下 `data/exports/<id>.mid`（只写临时文件，
+失败即删除），`GET /api/exports` 列表与之前完全一致，已有片段照常下载；
+故障消除后同一区间可重新导出（详见 2.5）。
+
+### 2.4 长片段的编码/发送暂留字节（流式导出）
+
+- 编码侧：`build_slice` 只产出事件列表，`SliceResult.iter_bytes()` 按
+  「MThd / MTrk 头 / 每个事件一块」流式产出（单块通常 3–8 字节）；
+  落盘 `storage.save_export` 逐块写临时文件，成功后 `os.replace` 原子发布。
+  因此**编码与写盘期间同时存活的已编码字节峰值 ≈ 单个事件块**，不随片段长度增长。
+- 发送侧（`?response=file`）：写盘完成后直接从该文件以固定 `DOWNLOAD_CHUNK`
+  （4096 字节）读取并流式发送，不再在内存中重新拼出整份响应体；发送峰值 ≈ 4096
+  字节或更小，也不随片段长度增长。
+- 携带统计：JSON 回执的 `encoding` 字段；文件模式响应头
+  `X-Peak-Retained-Bytes`（编码侧峰值）、`X-Export-Bytes`、`Location` 等。
+  实测长片段 680,025 字节（短片段的 7907 倍）时，编码峰值仍为 14 字节、
+  发送峰值为 4096 字节（见第 7 节）。
+
+### 2.5 故障语义（无回执、列表不出现、可重试）
+
+| 情形 | 响应 | 归档/导出副作用 | 恢复 |
+| --- | --- | --- | --- |
+| 上传校验失败（含尾部截断） | 400 + 字节位置 | 不写原文件/索引 | 换正确文件即可 |
+| 归档原轨在选段后被截断 | 400 `field=track_length` + `truncation_offset` / `truncation_position` / `missing_bytes` | 不新建导出 | 修复/重新归档原轨后可导出 |
+| 导出写盘中途出错 | 500 `export_write_failed`，`export_committed=false`，无 `export_id` | 临时文件删除；`data/exports` 无新文件；`GET /api/exports` 数量不变；已有导出照常下载 | 故障消除后重试同区间成功 |
+
+实现方式：导出先编码为**独立的 `export_id` 临时文件**，逐块写入，全部写完才
+`os.replace` 原子发布；失败路径删除临时文件并抛 `ExportFailed`。因此任何时刻
+列表里都不会出现半成品片段。
 
 ---
 
@@ -220,6 +278,10 @@ curl -F 'file=@samples/bad_magic.mid' http://localhost:8000/api/midi
 - 写入器同样实现 running status：连续相同状态的通道事件省略状态字节
   （meta 事件后重置），导出的 86 字节样例中即包含 running status 编码，
   已被自研解码器与独立的 `mido` 同时正确回读。
+- **流式编码**：`write_midi_iter` 先做一遍**只计数**的编码（不分配轨道缓冲），
+  用同一 `_encode_event_body` 同时驱动计数与输出，因此 `MTrk` 声明长度与随后
+  实际写出的字节严格一致；输出按「头 / 轨头 / 每事件一块」产出。
+  `write_midi` 只是把该流拼起来（供样例与测试使用）。
 
 **导出切片算法**（`build_slice`，基于配对后的音符区间而非简单拷贝事件）
 
@@ -233,7 +295,9 @@ curl -F 'file=@samples/bad_magic.mid' http://localhost:8000/api/midi
    - 输出 note-off 于 `min(b,E)-S`（`b>=E` 时即在终点释放）；
    - 同 tick 的 off/on 顺序用源字节偏移做稳定排序键，保证同音高连奏
      “先 off 后 on”，不会被错误释放。
-3. 导出文件重新走自研编码器并落盘 `data/exports/`，返回统计与下载地址。
+3. 导出文件用流式编码器逐块写入 `data/exports/<export_id>.mid`（临时文件 +
+   原子发布），返回统计与下载地址；`?response=file` 时再以固定 4 KiB 块从该
+   文件流式发送（见 2.4）。
 
 ---
 
@@ -316,15 +380,18 @@ data/
 ```
 app/
   __init__.py
-  midi_codec.py   # VLQ、解析器（running status/白名单/单通道/不重叠/字节位置）、写入器、切片算法
-  storage.py      # 原文件/索引/导出的原子落盘与列举
-  main.py         # FastAPI 路由、错误处理、统计报告、内容协商
+  midi_codec.py   # VLQ、解析器（running status/白名单/单通道/不重叠/字节位置）、流式写入器、切片算法
+  storage.py      # 原文件/索引/导出的原子落盘与列举（导出一块块写临时文件）
+  metering.py     # 编码/写盘/发送的暂留字节计数器（导出回执与演示使用）
+  main.py         # FastAPI 路由、错误处理、统计报告、内容协商、流式发送
 scripts/
-  make_samples.py # 生成全部样例与期望计划
-  verify_e2e.py   # 59 项端到端检查（可 --spawn 自启 uvicorn，也可 --base-url 对接 Compose）
-  curl_smoke.sh   # 可复制的 curl 全流程
+  make_samples.py       # 生成全部样例与期望计划
+  verify_e2e.py         # 59 项端到端检查（可 --spawn 自启 uvicorn，也可 --base-url 对接 Compose）
+  demo_export_memory.py # 本地 Python API 示例：长短片段暂留字节峰值、尾部截断、写盘中断重试
+  curl_smoke.sh         # 可复制的 curl 全流程
 tests/
-  test_codec.py   # 15 个无第三方依赖单元测试
+  test_codec.py           # 18 个无第三方依赖单元测试（编解码/写入器/切片）
+  test_export_streaming.py # 8 个 API 级测试（字节一致、MTrk 长度、截断、写盘失败重试）
 samples/          # 随仓提交的样例 MIDI + cross_boundary.plan.json
 Dockerfile
 docker-compose.yml
@@ -335,15 +402,19 @@ requirements.txt
 
 ## 7. 实测结果
 
-测试环境：Python 3.11.2 虚拟环境（fastapi 0.115.6、uvicorn 0.34.0、
-python-multipart 0.0.20、pydantic 2.10.4；另装 mido 1.3.3 仅作独立回读），
-Linux x86_64，无 Docker。
+测试环境：Python 3.11.2（fastapi 0.115.6、uvicorn 0.34.0、python-multipart 0.0.20、
+pydantic 2.10.4、starlette 0.41.3；另装 mido 1.3.3 仅作独立回读，httpx 仅用于
+进程内 TestClient），Linux x86_64，无 Docker。
 
-1. **单元测试**：`.venv/bin/python -I -m unittest discover -s tests`
-   → `Ran 15 tests ... OK`，覆盖 VLQ 边界、手写 running status、
-   写入器 running-status 往返、五类字节位置错误、重叠/多通道/非法事件/缺 EOT、
-   切片计划与区间参数校验。
-2. **端到端**：`.venv/bin/python scripts/verify_e2e.py --spawn`
+1. **单元测试**：`python3 -m unittest discover -s tests`
+   → `Ran 26 tests ... OK`（`-I` 隔离模式：18 项通过、8 项 API 测试自动跳过；
+   测试模块使用临时 `MIDI_DATA_DIR`，不触碰运行时归档；API 级测试与
+   本地示例需要额外安装 `httpx`（仅测试/演示依赖，服务运行时不使用）。
+   覆盖 VLQ 边界、手写 running status、写入器 running-status 往返、流式分块与
+   `MTrk` 声明长度、五类字节位置错误、重叠/多通道/非法事件/缺 EOT、
+   切片计划与区间参数校验、直接返回/下载字节一致、尾部截断位置、写盘中断重试。
+   命令：`python3 -m unittest discover -s tests -v`（`-I` 隔离模式亦可）。
+2. **端到端**：`python3 scripts/verify_e2e.py --spawn`
    → `TOTAL 59  PASSED 59  FAILED 0`，退出码 0；结构化报告在
    `data/verify/e2e_report.json`，完整日志 `data/verify/e2e_final.log`。
    覆盖：健康检查；multipart（含异名字段 `midi`）与原始 body 两种上传；
@@ -353,23 +424,46 @@ Linux x86_64，无 Docker。
    `[0,1200)`、`[600,1800)`、`[2400,3000)` 重复导出的对齐与同音高连奏；
    5 个坏样例 + 3 个语义坏文件全部 400 且位置正确；
    **拒收之后再次上传与导出成功**；404/422/区间校验；导出与归档列表。
-3. **curl 实操转录**：`scripts/curl_smoke.sh` 对 8000 端口最终代码实跑通过
+3. **本地 Python API 示例**：`python3 scripts/demo_export_memory.py
+   --long-repeats 40000`（进程内 TestClient + 隔离 `MIDI_DATA_DIR`，
+   结果写入 `data/verify/export_memory_demo.json`）：
+   - 短片段 `[1200,2400)`：86 字节；长片段 `[0,76799999)`：680,025 字节，
+     **大小相差 7907 倍**；
+   - 编码/写盘期间暂留的已编码字节峰值：短 **14 B**，长 **14 B**（最大单块
+     为 MThd 头）；
+     整份拼接次数：短 0，长 0；
+   - 直接返回模式发送峰值：短 86 B（本身小于 4 KiB），长 **4096 B**（固定块长）；
+   - 直接返回字节与 `GET /api/exports/{id}/file` 下载字节完全一致；
+     `MTrk` 声明轨道体长度 == 实际写出长度（短片 108/108，长片同样成立）；
+     回读 end tick = 3000、速度
+     `[(0,600000),(600,500000)]`、6 个音符与原导出一致；
+   - 尾部截断原轨：400，`field=track_length`，`byte_offset=18`（长度字段），
+     `truncation_offset=118` = 实际文件大小（原文件 130 字节，缺 12 字节），
+     无 `export_id`；
+   - 注入写盘中断（20 字节后失败）：500 `export_write_failed`，
+     `export_committed=false`，无回执/无新导出/无残留临时文件，列表数量不变，
+     已有导出照常 200；故障移除后同一区间重试成功（回执 201）且回读正确。
+   （`MIDI_EXPORT_FAULT_AFTER_BYTES` 是仅用于测试/演示的故障注入钩子，
+   仅影响 `exports/` 下的写盘，生产环境不设置即可。）
+4. **curl 实操转录**：`scripts/curl_smoke.sh` 对 8000 端口最终代码实跑通过
    （另单独验证了字段名 `midi` 的 multipart 上传与 `/slice` 别名），
    转录存于 `data/verify/curl_transcript_final.txt`（含上面第 2 节的真实响应）。
-4. **独立解析器交叉验证**：`mido.MidiFile` 能正常读取 `cross_boundary.mid`
+5. **独立解析器交叉验证**（mido 仅用于本机校验，运行时不依赖）：`mido.MidiFile` 能正常读取 `cross_boundary.mid`
    及所有导出片段（format 0、PPQN 480），并对五个坏样例同样抛 EOFError/
    OSError；mido 重建的音符区间与本项目断言一致。
-5. **容器配置核对**：`requirements.txt` 在干净虚拟环境中安装成功；
+6. **容器配置核对**：`requirements.txt` 在干净环境中安装成功；
    `docker-compose.yml` 通过 YAML 解析，服务/端口/卷/健康检查齐备；
-   应用导入后注册 17 条路由（含别名）。
+   应用导入后注册 18 条路由（含 4 个内置文档路由与上传/导出别名）。
 
 ### 复现实验
 
 ```bash
-.venv/bin/pip install -r requirements.txt mido==1.3.3   # mido 仅用于脚本的独立回读
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt mido==1.3.3 httpx  # 后两者仅测试/演示用
 .venv/bin/python scripts/make_samples.py
-.venv/bin/python -I -m unittest discover -s tests -v
+.venv/bin/python -m unittest discover -s tests -v
 .venv/bin/python scripts/verify_e2e.py --spawn
+.venv/bin/python scripts/demo_export_memory.py --long-repeats 40000
 # 或先 docker compose up --build，再：
 .venv/bin/python scripts/verify_e2e.py --base-url http://127.0.0.1:8000
 bash scripts/curl_smoke.sh http://127.0.0.1:8000
@@ -392,9 +486,19 @@ bash scripts/curl_smoke.sh http://127.0.0.1:8000
 - **导出范围**要求 `0 <= start < end <= 轨结束 tick（EOT 的绝对 tick）`；
   越界返回 400 而不是静默截断。导出始终生成新的 `export_id` 与新文件，
   不做缓存去重。
+- **流式写出的边界**：整份编码**字节**不再驻留内存，但导出事件列表
+  （`SliceResult.events`）与解析出的原轨事件/音符仍按音符数量驻留——这是切片
+  语义需要的数据，与「已编码字节」无关。超长轨（实测 68 万字节/4 万音符）
+  处理良好；若要支持千万级事件的曲目，下一步应把 `build_slice` 也改成生成器。
 - **未做**：上传大小上限/鉴权/多用户配额、导出任务队列（当前为同步生成，
-  小文件足够）、SQLite 等额外索引（当前索引即盘上 JSON，满足“建索引也写盘”）、
-  容器在本沙箱的真实 `docker compose up` 验证（环境无 Docker/守护进程与
-  root 权限；配置已静态核对，应用层已用等价 uvicorn 全量实测）。
+  处理上千音符只需毫秒级）、SQLite 等额外索引（当前索引即盘上 JSON，满足
+  “建索引也写盘”）、容器在本沙箱的真实 `docker compose up` 验证（环境无
+  Docker/守护进程与 root 权限；配置已静态核对，应用层已用等价 uvicorn 全量实测）。
+- **`?response=file` 的状态码**：语义上它新建了一个导出（`X-Export-Created: 201`、
+  `Location` 指向 `GET /api/exports/{id}/file`），但响应体是文件本身，按 HTTP
+  规范用 200 返回（与下载接口一致）；默认（JSON 回执）模式仍是 201。
+- **唯一的生产环境非必需代码**：`MIDI_EXPORT_FAULT_AFTER_BYTES` 故障注入钩子
+  （未设置时完全无副作用）与 `app/metering.py` 的计数器（无请求作用域时只做一次
+  上下文变量查询）；如不需要可删去，导出路径本身不依赖它们。
 - 运行时数据目录 `data/` 已在 `.gitignore` 中忽略（保留 `.gitkeep`）；
   `samples/` 与脚本、测试随仓库提交。

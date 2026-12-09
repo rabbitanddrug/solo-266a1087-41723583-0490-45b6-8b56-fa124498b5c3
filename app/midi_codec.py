@@ -25,6 +25,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Optional
 
+try:  # metering is optional: the codec stays usable without the app package
+    from . import metering as _metering
+except ImportError:  # pragma: no cover - direct module use / scripts
+    _metering = None  # type: ignore[assignment]
+
 # ---------------------------------------------------------------------------
 # Errors
 # ---------------------------------------------------------------------------
@@ -395,6 +400,9 @@ def parse_midi(data: bytes) -> MIDIDocument:
     track_data_offset = track_offset + 8
     track_data_end = track_data_offset + track_length
     if track_data_end > size:
+        # The declared track end lies past EOF: report both the length field
+        # (the usual precise error location) and the first original-file byte
+        # that is missing, so callers can point at the tail truncation itself.
         raise MIDIError(
             f"track length out of bounds: MTrk length field at byte position "
             f"{length_field_offset + 1} declares {track_length} track bytes "
@@ -406,6 +414,9 @@ def parse_midi(data: bytes) -> MIDIDocument:
             declared_track_end=track_data_end,
             file_size=size,
             track_length=track_length,
+            truncation_offset=size,
+            truncation_position=size + 1,
+            missing_bytes=track_data_end - size,
             field="track_length",
         )
 
@@ -700,59 +711,87 @@ class OutEvent:
     order_key: int = 0  # source byte offset used as stable tie-breaker
 
 
-def write_midi(events: list[OutEvent], ppqn: int, *, use_running_status: bool = True) -> bytes:
-    """Encode a format-0 / PPQN MIDI file from output events.
+def _out_event_sort_key(e: OutEvent) -> tuple[int, int, int]:
+    group = 0 if e.kind == EVENT_TEMPO else 2 if e.kind == EVENT_EOT else 1
+    return (e.tick, group, e.order_key)
 
-    Events are sorted by ``(tick, group, order_key)`` where tempo meta events
-    (group 0) precede note events (group 1) at the same tick; the End of Track
-    is appended at the last tick. Running status is used for consecutive
-    channel messages carrying the same status byte (meta events cancel it),
-    matching what the decoder accepts.
+
+def _ordered_with_eot(events: list[OutEvent]) -> list[OutEvent]:
+    """Sort events by ``(tick, group, order_key)`` and append End of Track.
+
+    Tempo meta events (group 0) precede note events (group 1) at the same
+    tick; the End of Track is appended at the last tick.
     """
+    ordered = sorted(events, key=_out_event_sort_key)
+    if not ordered:
+        raise ValueError("cannot write a MIDI file with no events")
+    last_tick = max(e.tick for e in ordered)
+    ordered.append(OutEvent(tick=last_tick, kind=EVENT_EOT, order_key=0))
+    return ordered
+
+
+def _encode_event_body(
+    e: OutEvent, running: Optional[int], use_running_status: bool
+) -> tuple[bytes, Optional[int]]:
+    """Encode one event *without* its delta time.
+
+    Returns ``(bytes, new_running_status)``. The same function drives both the
+    exact-size pass and the emission pass, so the MTrk length field can never
+    disagree with the bytes actually written.
+    """
+    if e.kind == EVENT_TEMPO:
+        us = e.us_per_quarter if e.us_per_quarter is not None else 500_000
+        if not (1 <= us <= 0xFFFFFF):
+            raise ValueError("tempo microseconds-per-quarter must fit 24 bits")
+        return (
+            bytes((0xFF, 0x51, 0x03, (us >> 16) & 0xFF, (us >> 8) & 0xFF, us & 0xFF)),
+            None,
+        )
+    if e.kind == EVENT_EOT:
+        return b"\xFF\x2F\x00", None
+    if e.kind in (EVENT_NOTE_ON, EVENT_NOTE_OFF):
+        if e.pitch is None or e.velocity is None:
+            raise ValueError("note events need pitch and velocity")
+        status = (0x90 if e.kind == EVENT_NOTE_ON else 0x80) | (e.channel & 0x0F)
+        data = bytes((e.pitch & 0x7F, e.velocity & 0x7F))
+        if use_running_status and status == running:
+            return data, running
+        return bytes((status,)) + data, status
+    raise ValueError(f"unknown output event kind: {e.kind}")
+
+
+def _validate_ppqn(ppqn: int) -> None:
     if not (1 <= ppqn <= 0x7FFF):
         raise ValueError("ppqn must be in 1..32767")
 
-    def sort_key(e: OutEvent) -> tuple[int, int, int]:
-        group = 0 if e.kind == EVENT_TEMPO else 2 if e.kind == EVENT_EOT else 1
-        return (e.tick, group, e.order_key)
 
-    ordered = sorted(events, key=sort_key)
-    if not ordered:
-        raise ValueError("cannot write a MIDI file with no events")
+def write_midi_iter(
+    events: list[OutEvent], ppqn: int, *, use_running_status: bool = True
+) -> Iterator[bytes]:
+    """Encode a format-0 / PPQN MIDI file as a stream of small chunks.
 
-    last_tick = max(e.tick for e in ordered)
-    ordered.append(OutEvent(tick=last_tick, kind=EVENT_EOT, order_key=0))
+    The first chunk is the 14-byte ``MThd`` header, the second chunk is the
+    ``MTrk`` magic plus its exact length field, and every following chunk is
+    one event (delta-time VLQ + event bytes, typically 3-8 bytes). Nothing
+    proportional to the clip length is retained: callers can write each chunk
+    straight to disk / to the network socket before pulling the next one.
 
-    body = bytearray()
+    Because the track length is computed by the same ``_encode_event_body``
+    used for emission, the declared ``MTrk`` length always matches the number
+    of bytes yielded after it.
+    """
+    _validate_ppqn(ppqn)
+    ordered = _ordered_with_eot(events)
+
+    # Exact-size pass: no track-sized buffer is allocated.
     prev_tick = 0
     running: Optional[int] = None
+    body_length = 0
     for e in ordered:
-        if e.tick < prev_tick:  # pragma: no cover - sorted
-            raise ValueError("events must be tick ordered")
-        body += encode_vlq(e.tick - prev_tick)
+        delta = e.tick - prev_tick
         prev_tick = e.tick
-
-        if e.kind == EVENT_TEMPO:
-            us = e.us_per_quarter if e.us_per_quarter is not None else 500_000
-            if not (1 <= us <= 0xFFFFFF):
-                raise ValueError("tempo microseconds-per-quarter must fit 24 bits")
-            body += b"\xFF\x51\x03"
-            body += bytes(((us >> 16) & 0xFF, (us >> 8) & 0xFF, us & 0xFF))
-            running = None
-        elif e.kind == EVENT_EOT:
-            body += b"\xFF\x2F\x00"
-            running = None
-        elif e.kind in (EVENT_NOTE_ON, EVENT_NOTE_OFF):
-            if e.pitch is None or e.velocity is None:
-                raise ValueError("note events need pitch and velocity")
-            status = (0x90 if e.kind == EVENT_NOTE_ON else 0x80) | (e.channel & 0x0F)
-            if use_running_status and status == running:
-                body += bytes((e.pitch & 0x7F, e.velocity & 0x7F))
-            else:
-                body += bytes((status, e.pitch & 0x7F, e.velocity & 0x7F))
-                running = status
-        else:
-            raise ValueError(f"unknown output event kind: {e.kind}")
+        event_bytes, running = _encode_event_body(e, running, use_running_status)
+        body_length += len(encode_vlq(delta)) + len(event_bytes)
 
     # MThd data (length 6): format u16 = 0, number of tracks u16 = 1,
     # division u16 = PPQN (high bit clear).
@@ -763,8 +802,58 @@ def write_midi(events: list[OutEvent], ppqn: int, *, use_running_status: bool = 
         + (1).to_bytes(2, "big")
         + ppqn.to_bytes(2, "big")
     )
-    track = MTRK_MAGIC + len(body).to_bytes(4, "big") + bytes(body)
-    return header + track
+    for prefix in (header, MTRK_MAGIC + body_length.to_bytes(4, "big")):
+        if _metering is not None:
+            _metering.encoded_chunk_retained(len(prefix))
+        try:
+            yield prefix
+        finally:
+            if _metering is not None:
+                _metering.encoded_chunk_released(len(prefix))
+
+    prev_tick = 0
+    running = None
+    for e in ordered:
+        delta = e.tick - prev_tick
+        prev_tick = e.tick
+        event_bytes, running = _encode_event_body(e, running, use_running_status)
+        chunk = encode_vlq(delta) + event_bytes
+        if _metering is not None:
+            _metering.encoded_chunk_retained(len(chunk))
+        try:
+            yield chunk
+        finally:
+            if _metering is not None:
+                _metering.encoded_chunk_released(len(chunk))
+
+
+def encoded_midi_size(
+    events: list[OutEvent], ppqn: int, *, use_running_status: bool = True
+) -> int:
+    """Exact byte size of the file :func:`write_midi_iter` would emit."""
+    _validate_ppqn(ppqn)
+    ordered = _ordered_with_eot(events)
+    prev_tick = 0
+    running: Optional[int] = None
+    body_length = 0
+    for e in ordered:
+        delta = e.tick - prev_tick
+        prev_tick = e.tick
+        event_bytes, running = _encode_event_body(e, running, use_running_status)
+        body_length += len(encode_vlq(delta)) + len(event_bytes)
+    return 14 + 8 + body_length
+
+
+def write_midi(events: list[OutEvent], ppqn: int, *, use_running_status: bool = True) -> bytes:
+    """Encode a complete format-0 / PPQN MIDI file in memory.
+
+    Kept for small callers (fixtures / tests). The service's export path uses
+    :func:`write_midi_iter` so it never materialises the encoded clip.
+    """
+    data = b"".join(write_midi_iter(events, ppqn, use_running_status=use_running_status))
+    if _metering is not None:
+        _metering.whole_clip_materialized(len(data))
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -774,7 +863,17 @@ def write_midi(events: list[OutEvent], ppqn: int, *, use_running_status: bool = 
 
 @dataclass
 class SliceResult:
-    data: bytes
+    """Independent clip for ``[start_tick, end_tick)``.
+
+    The encoded MIDI is *not* materialised here: ``events``/``ppqn`` fully
+    describe it, :meth:`iter_bytes` streams it in small chunks (header,
+    track header, one event per chunk) and :attr:`encoded_bytes` is the
+    exact on-disk size from a counting pass. :attr:`data` is a convenience
+    for tests/fixtures that joins the stream; the service never touches it.
+    """
+
+    events: list[OutEvent]
+    ppqn: int
     start_tick: int
     end_tick: int
     baseline_tempo_us: int
@@ -782,6 +881,18 @@ class SliceResult:
     exported_notes: list[NoteInterval]
     crossing_pitches: list[int]
     released_at_end_pitches: list[int]
+
+    def iter_bytes(self) -> Iterator[bytes]:
+        return write_midi_iter(self.events, self.ppqn, use_running_status=True)
+
+    @property
+    def encoded_bytes(self) -> int:
+        return encoded_midi_size(self.events, self.ppqn, use_running_status=True)
+
+    @property
+    def data(self) -> bytes:
+        """Whole encoded clip in memory (tests / small fixtures only)."""
+        return write_midi(self.events, self.ppqn, use_running_status=True)
 
 
 def tempo_at(doc: MIDIDocument, tick: int) -> int:
@@ -875,9 +986,10 @@ def build_slice(doc: MIDIDocument, start: int, end: int) -> SliceResult:
         if n.off_tick >= end and n.on_tick < end:
             released_at_end.append(n.pitch)
 
-    payload = write_midi(out, doc.ppqn, use_running_status=True)
+    payload_events = sorted(out, key=_out_event_sort_key)
     return SliceResult(
-        data=payload,
+        events=payload_events,
+        ppqn=doc.ppqn,
         start_tick=start,
         end_tick=end,
         baseline_tempo_us=baseline_us,
@@ -896,3 +1008,25 @@ def build_slice(doc: MIDIDocument, start: int, end: int) -> SliceResult:
 def iter_events(data: bytes) -> Iterator[MIDIEvent]:
     """Parse and yield events (convenience wrapper)."""
     return iter(parse_midi(data).events)
+
+
+def read_track_span(data: bytes) -> tuple[int, int]:
+    """Return ``(declared_track_data_end, actual_file_size)`` from the header.
+
+    Used to report tail truncation without relying on a parser error: even a
+    file whose MTrk length field claims more bytes than exist gives both the
+    declared end offset and the real file size (the first missing byte is at
+    the file size, 0-based).
+    """
+    if len(data) < 22 or data[0:4] != MTHD_MAGIC:
+        raise MIDIError("cannot read track span: missing MThd header", byte_offset=0)
+    header_length = _u32(data, 4)
+    track_offset = 8 + header_length
+    if track_offset + 8 > len(data) or data[track_offset:track_offset + 4] != MTRK_MAGIC:
+        raise MIDIError(
+            f"bad track magic at byte position {track_offset + 1}",
+            byte_offset=track_offset,
+            field="track_magic",
+        )
+    track_length = _u32(data, track_offset + 4)
+    return track_offset + 8 + track_length, len(data)

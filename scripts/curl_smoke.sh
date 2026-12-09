@@ -45,7 +45,7 @@ echo; echo "== export directly as file bytes (?response=file)"
 curl -sS -D "$WORK/file.h" -o "$WORK/export2.mid" -w 'file-mode HTTP %{http_code}, %{size_download} bytes\n' \
   -X POST "$BASE/api/midi/$FID/exports?response=file" -H 'Content-Type: application/json' \
   -d '{"start_tick":1200,"end_tick":2400}'
-grep -iE '^(content-type|x-index-bytes|x-original-bytes-read):' "$WORK/file.h" || true
+grep -iE '^(content-type|location|x-export-created|x-export-bytes|x-peak-retained-bytes|x-index-bytes|x-original-bytes-read):' "$WORK/file.h" || true
 cmp -s "$WORK/export.mid" "$WORK/export2.mid" && echo "two downloads are byte-identical"
 
 echo; echo "== bad fixtures (expect HTTP 400 with byte_offset)"

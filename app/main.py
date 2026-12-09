@@ -13,16 +13,24 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, AsyncIterator, Optional
 
 from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
-from . import storage
-from .midi_codec import MIDIError, build_slice, parse_midi
+from . import metering, storage
+from .midi_codec import MIDIError, build_slice, parse_midi, read_track_span
+
+
+class ExportFailed(Exception):
+    """Disk/encoding failure while committing an export (no receipt is sent)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
 
 # All ids are 16 lowercase hex chars (uuid4().hex[:16]); validate path ids so
 # a crafted segment cannot escape the storage directories.
@@ -55,6 +63,19 @@ app.add_middleware(
 async def midi_error_handler(_request: Request, exc: MIDIError) -> JSONResponse:
     """All codec errors become 400 with flat byte-position fields."""
     return JSONResponse(status_code=400, content=exc.to_dict())
+
+
+@app.exception_handler(ExportFailed)
+async def export_failed_handler(_request: Request, exc: ExportFailed) -> JSONResponse:
+    """A mid-write export failure is a 500 with no receipt and no new clip."""
+    return JSONResponse(
+        status_code=500,
+        content={
+            "error": "export_write_failed",
+            "message": exc.message,
+            "export_committed": False,
+        },
+    )
 
 
 def _not_found(message: str, **extra: Any) -> JSONResponse:
@@ -265,10 +286,41 @@ def _wants_file_bytes(request: Request) -> bool:
     return "audio/midi" in accept or "application/octet-stream" in accept
 
 
+DOWNLOAD_CHUNK = 4096  # fixed send buffer: peak send bytes do not follow clip size
+
+
+async def _stream_export_file(
+    export_file: Path, export_id: str
+) -> AsyncIterator[bytes]:
+    """Stream the committed export to the client in fixed-size chunks.
+
+    The file on disk *is* the canonical export (the exact bytes
+    ``GET /api/exports/{id}/file`` serves), so the direct-return mode reads
+    it back chunk by chunk instead of holding a response-sized buffer.
+
+    If the client disconnects before even the first chunk is sent, the
+    just-committed export is removed again: no bytes of the clip reached the
+    caller, so it must not appear as a new export.
+    """
+    sent = False
+    try:
+        with export_file.open("rb") as fh:
+            while True:
+                chunk = fh.read(DOWNLOAD_CHUNK)
+                if not chunk:
+                    break
+                sent = True
+                metering.send_chunk(len(chunk))
+                yield chunk
+    finally:
+        if not sent:
+            storage.delete_export(export_id)
+
+
 @app.post("/api/midi/{file_id}/exports", status_code=201, tags=["export"])
 @app.post("/api/midi/{file_id}/export", status_code=201, tags=["export"])
 @app.post("/api/midi/{file_id}/slice", status_code=201, tags=["export"])
-def create_export(file_id: str, req: ExportRequest, request: Request) -> Response:
+async def create_export(file_id: str, req: ExportRequest, request: Request) -> Response:
     if not _valid_id(file_id):
         return _not_found("unknown file_id", file_id=file_id)
     index_file = storage.index_path(file_id)
@@ -280,15 +332,47 @@ def create_export(file_id: str, req: ExportRequest, request: Request) -> Respons
     # disk; the byte count of that read is reported back to the caller.
     raw = original_file.read_bytes()
     original_bytes_read = len(raw)
+    try:
+        declared_track_end, actual_file_size = read_track_span(raw)
+    except MIDIError:
+        # Header too short/damaged to locate the MTrk length field: let
+        # parse_midi below produce the precise byte-position error instead.
+        declared_track_end = actual_file_size = len(raw)
 
     # Re-decode the bytes actually read (also re-validates the archive).
-    doc = parse_midi(raw)
+    try:
+        doc = parse_midi(raw)
+    except MIDIError as exc:
+        # For a tail-truncated archive, add where the original file's bytes
+        # actually stop so the operator sees the shortfall in file terms.
+        if declared_track_end > actual_file_size:
+            exc.extra.setdefault("declared_track_end", declared_track_end)
+            exc.extra.setdefault("file_size", actual_file_size)
+            exc.extra.setdefault("truncation_offset", actual_file_size)
+            exc.extra.setdefault("truncation_position", actual_file_size + 1)
+            exc.extra.setdefault("missing_bytes", declared_track_end - actual_file_size)
+        raise
     slice_result = build_slice(doc, req.start_tick, req.end_tick)
 
+    # Size comes from a counting pass over the same encoder that streams the
+    # bytes; nothing proportional to the clip is materialised. The disk write
+    # below streams event-sized chunks, so the peak retained encoded bytes is
+    # one chunk regardless of clip length.
+    export_bytes = slice_result.encoded_bytes
+
     export_id = storage.new_id()
-    export_file = storage.save_export(export_id, slice_result.data)
+    with metering.export_scope() as scope:
+        try:
+            export_file, written = storage.save_export(export_id, slice_result.iter_bytes())
+            if written != export_bytes:  # pragma: no cover - deterministic encoder
+                raise RuntimeError(
+                    f"export encoder wrote {written} bytes, counted {export_bytes}"
+                )
+        except Exception as exc:  # noqa: BLE001 - disk failure becomes a JSON 500
+            raise ExportFailed("export could not be written to disk") from exc
+        encoding_stats = scope.as_dict()
+
     index_bytes = index_file.stat().st_size
-    export_bytes = len(slice_result.data)
     download_name = (
         f"{Path(req.filename).name if req.filename else f'export_{file_id}'}"
         f"_{req.start_tick}-{req.end_tick}.mid"
@@ -315,25 +399,46 @@ def create_export(file_id: str, req: ExportRequest, request: Request) -> Respons
         "export_bytes": export_bytes,
         "index_bytes": index_bytes,
         "original_bytes_read": original_bytes_read,
-        "original_file_size": original_file.stat().st_size,
+        "original_file_size": actual_file_size,
+        # Original-file byte accounting: the MTrk length field declares where
+        # the track data should end; a truncated archive reports both the
+        # declared end and the first byte actually missing (at EOF).
+        "original_declared_track_end": declared_track_end,
+        "original_truncated_by": max(0, declared_track_end - actual_file_size),
+        "original_truncation_offset": (
+            actual_file_size if declared_track_end > actual_file_size else None
+        ),
         "export_path": str(export_file),
         "download_url": f"/api/exports/{export_id}/file",
+        # Retention accounting (see app/metering.py): the encoded clip is
+        # streamed in event-sized chunks, so these stay bounded as clips grow.
+        "encoding": encoding_stats,
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
 
     if _wants_file_bytes(request):
+        # The direct-return mode semantically creates the file (201), but HTTP
+        # requires 201 to come with a Location header, and rfc9110 reserves
+        # 201 for responses whose body describes the created resource. A raw
+        # MIDI body is the file itself, so it is returned as a 200 exactly
+        # like GET /api/exports/{id}/file (byte-identical, same media type).
         headers = {
             "Content-Disposition": f'attachment; filename="{download_name}"',
             "X-Export-Id": export_id,
+            "X-Export-Created": "201",
             "X-File-Id": file_id,
             "X-Export-Bytes": str(export_bytes),
             "X-Index-Bytes": str(index_bytes),
             "X-Original-Bytes-Read": str(original_bytes_read),
+            "X-Original-Truncated-By": str(report["original_truncated_by"]),
+            "X-Peak-Retained-Bytes": str(encoding_stats["peak_retained_encoded_bytes"]),
+            "Location": f"/api/exports/{export_id}/file",
             "X-Start-Tick": str(req.start_tick),
             "X-End-Tick": str(req.end_tick),
         }
-        return Response(
-            content=slice_result.data,
+        return StreamingResponse(
+            _stream_export_file(export_file, export_id),
+            status_code=200,
             media_type="audio/midi",
             headers=headers,
         )
